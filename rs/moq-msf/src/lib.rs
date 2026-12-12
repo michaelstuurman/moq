@@ -25,8 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_with::formats::Flexible;
-use serde_with::{DurationMilliSeconds, DurationMilliSecondsWithFrac};
+use serde_with::DurationMilliSecondsWithFrac;
 
 /// The default track name for the MSF catalog.
 pub const DEFAULT_NAME: &str = "catalog";
@@ -218,8 +217,11 @@ pub struct Track {
 	/// The longest any group of this track lasts (MSF `maxGroupDuration`).
 	///
 	/// Serialized as a JSON number of whole milliseconds, rounded up: a maximum must not fall
-	/// below the group it bounds.
-	#[serde_as(as = "Option<CeilMillis>")]
+	/// below the group it bounds. Read from any non-negative JSON number, fractions included, as
+	/// draft-ietf-moq-msf-02 section 5.2.26 allows. A value that is not one, such as a string or a
+	/// negative number, is read as absent rather than failing the catalog.
+	#[serde_as(as = "CeilMillis")]
+	#[serde(default)]
 	pub max_group_duration: Option<Duration>,
 
 	/// Jitter (non-standard extension; not in the MSF/CMSF drafts).
@@ -723,19 +725,34 @@ impl<'de> Deserialize<'de> for Role {
 	}
 }
 
-/// A duration as whole milliseconds, rounded up when written.
+/// An optional duration in milliseconds: written as whole milliseconds rounded up, read from any
+/// non-negative JSON number, and read as absent from anything else.
 struct CeilMillis;
 
-impl serde_with::SerializeAs<Duration> for CeilMillis {
-	fn serialize_as<S: serde::Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
-		let millis = duration.as_nanos().div_ceil(1_000_000);
-		serializer.serialize_u64(u64::try_from(millis).unwrap_or(u64::MAX))
+impl serde_with::SerializeAs<Option<Duration>> for CeilMillis {
+	fn serialize_as<S: serde::Serializer>(duration: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error> {
+		match duration {
+			Some(duration) => {
+				let millis = duration.as_nanos().div_ceil(1_000_000);
+				serializer.serialize_u64(u64::try_from(millis).unwrap_or(u64::MAX))
+			}
+			None => serializer.serialize_none(),
+		}
 	}
 }
 
-impl<'de> serde_with::DeserializeAs<'de, Duration> for CeilMillis {
-	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-		DurationMilliSeconds::<u64, Flexible>::deserialize_as(deserializer)
+impl<'de> serde_with::DeserializeAs<'de, Option<Duration>> for CeilMillis {
+	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
+		#[derive(Deserialize)]
+		#[serde(untagged)]
+		enum Raw {
+			Number(f64),
+			Other(serde::de::IgnoredAny),
+		}
+		Ok(match Raw::deserialize(deserializer)? {
+			Raw::Number(millis) if millis >= 0.0 => Duration::try_from_secs_f64(millis / 1_000.0).ok(),
+			_ => None,
+		})
 	}
 }
 
@@ -1147,6 +1164,26 @@ mod test {
 		let parsed = Catalog::<()>::from_str(json).unwrap();
 		assert_eq!(parsed.tracks[0].max_group_duration, Some(Duration::from_secs(2)));
 		assert!(parsed.to_json().unwrap().contains(r#""maxGroupDuration":2000"#));
+	}
+
+	// Any non-negative number is read, a fraction included; anything else is read as absent and
+	// leaves the rest of the catalog alone.
+	#[test]
+	fn max_group_duration_reads_numbers_only() {
+		for (value, read) in [
+			("2000.4", Some(Duration::from_micros(2_000_400))),
+			("0", Some(Duration::ZERO)),
+			("\"2000\"", None),
+			("-1", None),
+			("1e30", None),
+			("null", None),
+		] {
+			let json = format!(
+				r#"{{"version":"draft-01","tracks":[{{"name":"video","packaging":"loc","maxGroupDuration":{value}}}]}}"#
+			);
+			let parsed = Catalog::<()>::from_str(&json).unwrap_or_else(|err| panic!("{value}: {err}"));
+			assert_eq!(parsed.tracks[0].max_group_duration, read, "{value}");
+		}
 	}
 
 	// A maximum is written rounded up, so it never falls below the group it bounds or becomes zero.
