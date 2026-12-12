@@ -288,6 +288,10 @@ impl Producer {
 	/// The `availabilityStartTime` a live DASH manifest uses: the one already presented this run
 	/// (see [`Feed::presented`]), or else `chosen`, which every later manifest then keeps.
 	pub fn present(&self, chosen: Wall) -> Wall {
+		// Read first: every later manifest finds it set.
+		if let Some(presented) = self.presented() {
+			return presented;
+		}
 		let mut feed = self
 			.fanout
 			.feed

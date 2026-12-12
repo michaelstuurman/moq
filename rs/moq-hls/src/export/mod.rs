@@ -502,10 +502,8 @@ impl Broadcaster {
 		// Static only once every representation is final and no init is still building, so
 		// neither a listed nor a pending rendition stops being refreshed early.
 		let finished = !pending && representations().all(|rep| rep.ended);
-		if finished {
-			// The live presentation's anchor, if one was rendered, so the last manifest agrees.
-			availability_start = self.renditions.presented().or(availability_start);
-		} else {
+		// A static manifest names no `availabilityStartTime`.
+		if !finished {
 			// A dynamic presentation needs pts 0 anchored to the wall clock. The fallback is
 			// set whenever a segment has been listed.
 			let Some(chosen) = availability_start.or_else(|| self.renditions.anchor()) else {

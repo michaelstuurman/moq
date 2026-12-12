@@ -566,13 +566,18 @@ mod tests {
 		let mut requests = broadcast.requests();
 		let started = kio::clock::now();
 		let mut subscribing = Subscribing::<()>::hang_or_msf(&broadcast.consume());
-		let resolved = tokio::spawn(async move { kio::wait(|waiter| subscribing.poll_ok(waiter)).await });
+		// The subscription is handed back too, so the test sees what it still holds.
+		let resolved = tokio::spawn(async move {
+			let consumer = kio::wait(|waiter| subscribing.poll_ok(waiter)).await;
+			(consumer, subscribing)
+		});
 		let hang = next!(requests).await.expect("hang is asked").unwrap();
 		assert_eq!(hang.name(), hang::Catalog::DEFAULT_NAME);
 		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		// The MSF request is held, never answered.
 		let msf = next!(requests).await.expect("MSF is asked").unwrap();
 		assert_eq!(msf.name(), moq_msf::DEFAULT_NAME);
+		assert!(msf.subscription().is_some(), "MSF is still awaited");
 
 		let first = next!(requests).await.expect("hang is asked again").unwrap();
 		assert_eq!(first.name(), hang::Catalog::DEFAULT_NAME);
@@ -590,15 +595,19 @@ mod tests {
 		hang.update(&catalog, moq_net::Timestamp::from_millis(3_000).unwrap())
 			.unwrap();
 
-		let mut consumer = kio::clock::timeout(std::time::Duration::from_secs(600), resolved)
+		let (consumer, _subscribing) = kio::clock::timeout(std::time::Duration::from_secs(600), resolved)
 			.await
 			.expect("the subscription resolves")
-			.unwrap()
-			.expect("to hang");
+			.unwrap();
+		let mut consumer = consumer.expect("to hang");
 		assert_eq!(consumer.format(), CatalogFormat::Hang);
-		let snapshot = consumer.next().await.unwrap().expect("the retry's first catalog");
+		assert!(msf.subscription().is_none(), "the MSF request is let go");
+		let snapshot = kio::clock::timeout(std::time::Duration::from_secs(600), consumer.next())
+			.await
+			.expect("the retry's first catalog is read")
+			.unwrap()
+			.expect("the retry's first catalog");
 		assert_eq!(snapshot.value.audio.renditions.into_keys().collect::<Vec<_>>(), ["h"]);
-		drop(msf);
 	}
 
 	/// When MSF answers after hang was asked again, the retry goes on where it was rather than
