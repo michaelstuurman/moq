@@ -112,24 +112,23 @@ enum Pending<E: CatalogExt> {
 	Done,
 }
 
-/// Both catalogs asked at once.
-struct Either<E: CatalogExt> {
-	broadcast: moq_net::broadcast::Consumer,
-	hang: Hang<E>,
-	msf: Answer,
-}
-
-/// The hang subscription of [`Either`].
-enum Hang<E: CatalogExt> {
-	Asking(Box<super::hang::Consumer<E>>),
-	/// Refused, and asked again while MSF has not answered yet.
+/// Both catalogs asked at once, until one of them resolves the subscription.
+enum Either<E: CatalogExt> {
+	/// Hang has not answered; an MSF answer is kept until it does.
+	Asking {
+		broadcast: moq_net::broadcast::Consumer,
+		hang: Box<super::hang::Consumer<E>>,
+		msf: Answer,
+	},
+	/// Hang was refused while MSF has not answered yet: hang is asked again meanwhile.
 	Refused {
 		error: crate::Error,
 		retry: Box<Retry<E>>,
+		msf: moq_net::track::Subscribing,
 	},
 }
 
-/// The MSF subscription of [`Either`].
+/// The MSF subscription of [`Either::Asking`].
 enum Answer {
 	Asking(moq_net::track::Subscribing),
 	Ready(Box<moq_net::track::Subscriber>),
@@ -164,20 +163,31 @@ impl<E: CatalogExt> Subscribing<E> {
 	/// waiting for hang, yielding nothing, until the broadcast closes, which ends it. After the
 	/// switch the consumer reads only hang, as one from [`Self::new`] would.
 	pub fn hang_or_msf(broadcast: &moq_net::broadcast::Consumer) -> Self {
-		let hang = match broadcast.track(CatalogFormat::Hang.track()) {
-			Ok(track) => Hang::Asking(Box::new(super::hang::Consumer::new(track))),
-			Err(err) => Hang::refused(err.into(), broadcast),
-		};
+		// Hang is asked first.
+		let hang = broadcast
+			.track(CatalogFormat::Hang.track())
+			.map(|track| Box::new(super::hang::Consumer::new(track)));
 		let msf = match broadcast.track(CatalogFormat::Msf.track()) {
 			Ok(track) => Answer::Asking(track.subscribe(None).into_inner()),
 			Err(_) => Answer::Refused,
 		};
-		Self {
-			pending: Pending::Either(Box::new(Either {
+		let either = match hang {
+			Ok(hang) => Either::Asking {
 				broadcast: broadcast.clone(),
 				hang,
 				msf,
-			})),
+			},
+			Err(err) => match msf {
+				Answer::Asking(msf) => Either::Refused {
+					error: err.into(),
+					retry: Box::new(Retry::new(broadcast.clone())),
+					msf,
+				},
+				_ => return Self::failed(err.into()),
+			},
+		};
+		Self {
+			pending: Pending::Either(Box::new(either)),
 			skip_unsupported_text: false,
 		}
 	}
@@ -238,60 +248,91 @@ impl<E: CatalogExt> Subscribing<E> {
 	}
 
 	fn poll_either(&mut self, waiter: &kio::Waiter) -> Poll<Result<Consumer<E>, crate::Error>> {
-		let Pending::Either(either) = &mut self.pending else {
-			unreachable!("polled as both");
-		};
-		if let Answer::Asking(asking) = &mut either.msf
-			&& let Poll::Ready(answer) = asking.poll_ok(waiter)
-		{
-			either.msf = answer.map_or(Answer::Refused, |track| Answer::Ready(Box::new(track)));
-		}
-		if let Hang::Asking(consumer) = &mut either.hang
-			&& let Err(refused) = ready!(consumer.poll_info(waiter))
-		{
-			either.hang = Hang::refused(refused, &either.broadcast);
-		}
-		if let (Hang::Refused { retry, error }, Answer::Asking(_)) = (&mut either.hang, &either.msf) {
-			// MSF may never answer, so hang is asked again meanwhile, until the broadcast closes.
-			let Poll::Ready((hang, first)) = retry.poll_first(waiter) else {
-				if either.broadcast.poll_closed(waiter).is_ready() {
-					let error = error.clone();
-					self.pending = Pending::Failed(error.clone());
-					return Poll::Ready(Err(error));
+		loop {
+			let Pending::Either(either) = &mut self.pending else {
+				unreachable!("polled as both");
+			};
+			match &mut **either {
+				Either::Asking { hang, msf, .. } => {
+					if let Answer::Asking(asking) = msf
+						&& let Poll::Ready(answer) = asking.poll_ok(waiter)
+					{
+						*msf = answer.map_or(Answer::Refused, |track| Answer::Ready(Box::new(track)));
+					}
+					let answered = ready!(hang.poll_info(waiter));
+					let Pending::Either(either) = std::mem::replace(&mut self.pending, Pending::Done) else {
+						unreachable!("polled as both");
+					};
+					let Either::Asking { broadcast, hang, msf } = *either else {
+						unreachable!("asking above");
+					};
+					let error = match answered {
+						Ok(_) => {
+							return Poll::Ready(Ok(Consumer {
+								inner: State::Hang(*hang),
+							}));
+						}
+						Err(error) => error,
+					};
+					let retry = Box::new(Retry::new(broadcast));
+					let inner = match msf {
+						Answer::Refused => {
+							self.pending = Pending::Failed(error.clone());
+							return Poll::Ready(Err(error));
+						}
+						Answer::Ready(track) => State::Fallback {
+							msf: self.msf(*track),
+							hang: *retry,
+						},
+						// MSF may never answer, so hang is asked again meanwhile.
+						Answer::Asking(msf) => {
+							self.pending = Pending::Either(Box::new(Either::Refused { error, retry, msf }));
+							continue;
+						}
+					};
+					return Poll::Ready(Ok(Consumer { inner }));
 				}
-				return Poll::Pending;
-			};
-			tracing::info!(broadcast = %either.broadcast.info().path, "hang catalog answered before MSF; reading it");
-			self.pending = Pending::Done;
-			let inner = State::Primed {
-				hang,
-				first: Box::new(first),
-			};
-			return Poll::Ready(Ok(Consumer { inner }));
-		}
-		let Pending::Either(either) = std::mem::replace(&mut self.pending, Pending::Done) else {
-			unreachable!("polled as both");
-		};
-		let Either { hang, msf, .. } = *either;
-		let inner = match (hang, msf) {
-			(Hang::Asking(consumer), _) => State::Hang(*consumer),
-			(Hang::Refused { error, .. }, Answer::Refused) => return Poll::Ready(Err(error)),
-			// The retry goes on where it was.
-			(Hang::Refused { retry, .. }, Answer::Ready(track)) => State::Fallback {
-				msf: self.msf(*track),
-				hang: *retry,
-			},
-			(Hang::Refused { .. }, Answer::Asking(_)) => unreachable!("waits for MSF above"),
-		};
-		Poll::Ready(Ok(Consumer { inner }))
-	}
-}
-
-impl<E: CatalogExt> Hang<E> {
-	fn refused(error: crate::Error, broadcast: &moq_net::broadcast::Consumer) -> Self {
-		Self::Refused {
-			error,
-			retry: Box::new(Retry::new(broadcast.clone())),
+				Either::Refused { error, retry, msf } => {
+					if let Poll::Ready(answer) = msf.poll_ok(waiter) {
+						let error = error.clone();
+						let Pending::Either(either) = std::mem::replace(&mut self.pending, Pending::Done) else {
+							unreachable!("polled as both");
+						};
+						let Either::Refused { retry, .. } = *either else {
+							unreachable!("refused above");
+						};
+						return match answer {
+							// The retry goes on where it was.
+							Ok(track) => Poll::Ready(Ok(Consumer {
+								inner: State::Fallback {
+									msf: self.msf(track),
+									hang: *retry,
+								},
+							})),
+							Err(_) => {
+								self.pending = Pending::Failed(error.clone());
+								Poll::Ready(Err(error))
+							}
+						};
+					}
+					if let Poll::Ready((hang, first)) = retry.poll_first(waiter) {
+						tracing::info!(broadcast = %retry.broadcast.info().path, "hang catalog answered before MSF; reading it");
+						self.pending = Pending::Done;
+						let inner = State::Primed {
+							hang,
+							first: Box::new(first),
+						};
+						return Poll::Ready(Ok(Consumer { inner }));
+					}
+					// Until the broadcast closes.
+					if retry.broadcast.poll_closed(waiter).is_ready() {
+						let error = error.clone();
+						self.pending = Pending::Failed(error.clone());
+						return Poll::Ready(Err(error));
+					}
+					return Poll::Pending;
+				}
+			}
 		}
 	}
 }
@@ -366,7 +407,7 @@ impl<E: CatalogExt> Retry<E> {
 					// A failed or empty retry is dropped here, with its subscription.
 					Ok(None) | Err(_) => self.state = self.wait(),
 				},
-				Retrying::Spent => return Poll::Pending,
+				Retrying::Spent => panic!("hang retry polled after it handed out its catalog"),
 			}
 		}
 	}
