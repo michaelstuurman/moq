@@ -931,6 +931,38 @@ mod tests {
 		reader.abort();
 	}
 
+	/// Both catalogs refused fails the subscription with hang's error, not MSF's, whether MSF
+	/// is refused before or after hang's refusal is seen.
+	#[tokio::test(start_paused = true)]
+	async fn hang_or_msf_fails_with_hangs_error_when_both_are_refused() {
+		for msf_late in [false, true] {
+			let broadcast = moq_net::broadcast::Info::new().produce();
+			let mut requests = broadcast.requests();
+			let mut subscribing = Subscribing::<()>::hang_or_msf(&broadcast.consume());
+			assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+			let hangs = moq_net::Error::Stream(moq_net::StreamError::NotFound);
+			let msfs = moq_net::Error::Stream(moq_net::StreamError::Unauthorized);
+			let hang = within!(requests.requested_track()).unwrap();
+			assert_eq!(hang.name(), hang::Catalog::DEFAULT_NAME);
+			let msf = within!(requests.requested_track()).unwrap();
+			assert_eq!(msf.name(), moq_msf::DEFAULT_NAME);
+			hang.reject(hangs.clone());
+			if msf_late {
+				// The refusal of hang is seen while MSF is still asked.
+				for _ in 0..10 {
+					tokio::task::yield_now().await;
+					assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+				}
+			}
+			msf.reject(msfs);
+			let Err(err) = within!(kio::wait(|waiter| subscribing.poll_ok(waiter))) else {
+				panic!("both were refused");
+			};
+			assert_eq!(err.to_string(), crate::Error::from(hangs).to_string(), "{msf_late}");
+			drop(requests);
+		}
+	}
+
 	/// A skipped MSF catalog can be told: `unreadable` names it until a later one is read.
 	#[tokio::test(start_paused = true)]
 	async fn hang_or_msf_tells_a_skipped_msf_catalog() {

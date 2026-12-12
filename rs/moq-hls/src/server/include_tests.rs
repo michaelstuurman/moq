@@ -780,3 +780,55 @@ async fn an_unreadable_first_msf_catalog_answers_an_error() {
 	frames(&video, 3);
 	master(&server, "video/same", true).await;
 }
+
+// The grid kept across a switch from MSF to hang reaches the includes too: hang naming 4 s
+// leaves the include on the 2 s MSF listed.
+#[tokio::test(start_paused = true)]
+async fn an_include_shares_the_grid_kept_from_msf() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let root_url = crate::export::token(&root);
+	let route = origin
+		.route(
+			"room/live",
+			moq_net::origin::RouteOptions::hidden().with_identity(root.clone(), 0),
+		)
+		.unwrap();
+	let publication = route.broadcast();
+	let msf = publication
+		.create_track("catalog", hang::Catalog::default_track_info())
+		.unwrap();
+	let json = r#"{"version":"draft-01","tracks":[{"name":"same","packaging":"legacy","isLive":true,
+		"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000}]}"#;
+	let _group = msf
+		.append_group(Frame::new(Timestamp::ZERO, bytes::Bytes::from(json)))
+		.unwrap();
+	let video = publication
+		.create_track("same", hang::container::track_info(1))
+		.unwrap();
+	frames(&video, 0);
+	route.announce().unwrap();
+	let child = Identity::random();
+	let child_url = crate::export::token(&child);
+	let include = publish(&origin, "room/ladder", &child, &catalog());
+	frames(&include.video, 0);
+	let server = Server::new(origin.consume(), Default::default());
+	master(&server, &format!("@{root_url}/video/same"), true).await;
+
+	// Hang takes over, naming 4 s.
+	let mut value = parent_catalog();
+	value.audio.renditions.clear();
+	value.sync.interval = Some(Duration::from_secs(4));
+	let track = publication
+		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
+		.unwrap();
+	let mut hang = moq_json::snapshot::Producer::new(track, Default::default());
+	hang.update(&value, Timestamp::ZERO).unwrap();
+	master(&server, &format!("include/rung%2Fa/video/same/@{child_url}"), true).await;
+
+	let uri = format!("/room/live/@{root_url}/include/rung%2Fa/video/same/@{child_url}/media.m3u8");
+	let (status, playlist) = request(&server, &uri).await;
+	assert_eq!(status, StatusCode::OK, "{playlist}");
+	// Twice the kept 2 s interval; hang's 4 s would give 8.
+	assert!(playlist.contains("#EXT-X-TARGETDURATION:4"), "{playlist}");
+}

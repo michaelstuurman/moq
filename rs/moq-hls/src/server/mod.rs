@@ -979,6 +979,61 @@ mod tests {
 		asked
 	}
 
+	/// The cold-path probe asks for hang and MSF at once and hands the MSF reader to the
+	/// broadcaster: hang, refused, is not asked again before its first retry, and MSF is asked
+	/// once.
+	#[tokio::test(start_paused = true)]
+	async fn the_probe_hands_an_msf_catalog_to_the_broadcaster() {
+		let origin = produce_origin();
+		let route = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let started = kio::clock::now();
+		let asked = Arc::new(Mutex::new(Vec::new()));
+		let mut requests = route.broadcast().requests();
+		let asking = asked.clone();
+		tokio::spawn(async move {
+			let mut answered = Vec::new();
+			while let Ok(track) = requests.requested_track().await {
+				let at = kio::clock::now().saturating_duration_since(started);
+				asking.lock().unwrap().push((track.name().to_string(), at));
+				match track.name() {
+					hang::Catalog::DEFAULT_NAME => track.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+					"catalog" => {
+						let msf = track.accept(hang::Catalog::default_track_info());
+						let json = r#"{"version":"draft-01","tracks":[{"name":"video0","packaging":"legacy",
+							"isLive":true,"role":"video","codec":"vp8","width":320,"height":240,
+							"maxGroupDuration":2000}]}"#;
+						let group = msf
+							.append_group(moq_net::frame::Frame::new(
+								moq_net::Timestamp::ZERO,
+								bytes::Bytes::from(json),
+							))
+							.unwrap();
+						answered.push(Box::new((msf, group)) as Box<dyn std::any::Any + Send>);
+					}
+					_ => answered.push(Box::new(track)),
+				}
+			}
+		});
+
+		let server = Server::new(origin.consume(), Default::default());
+		let broadcaster = server.broadcaster("live").await.expect("broadcast announced");
+		kio::clock::timeout(Duration::from_secs(5), async {
+			while broadcaster.rendition(crate::export::Kind::Video, "video0").is_none() {
+				kio::clock::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("read from MSF");
+		kio::clock::sleep(Duration::from_millis(400)).await;
+		let asked = asked.lock().unwrap().clone();
+		let count = |name: &str| asked.iter().filter(|(asked, _)| asked == name).count();
+		assert_eq!(count(hang::Catalog::DEFAULT_NAME), 1, "{asked:?}");
+		assert_eq!(count("catalog"), 1, "{asked:?}");
+	}
+
 	/// Wait until the follower cuts `broadcaster` at a takeover, then a little longer, so anything
 	/// the takeover would ask of the origin has been asked.
 	async fn replaced(broadcaster: &Broadcaster) {
