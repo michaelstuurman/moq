@@ -49,6 +49,8 @@ enum State<E: CatalogExt> {
 	/// [`Subscribing::hang_or_msf`].
 	Awaiting {
 		hang: Retry<E>,
+		/// How the MSF track ended, which the stream ends with once the broadcast closes.
+		ended: Result<(), crate::Error>,
 	},
 	/// Switched to hang before MSF answered: its first snapshot is the next one read.
 	Primed {
@@ -160,7 +162,8 @@ impl<E: CatalogExt> Subscribing<E> {
 	///
 	/// While hang may still come, MSF problems do not end the stream: an MSF catalog that cannot
 	/// be read is skipped with a warning, and an MSF track that ends or fails leaves the consumer
-	/// waiting for hang, yielding nothing, until the broadcast closes, which ends it. After the
+	/// waiting for hang, yielding nothing, until the broadcast closes. The stream then ends as the
+	/// MSF track did: cleanly, or with its failure, as when the publisher was lost. After the
 	/// switch the consumer reads only hang, as one from [`Self::new`] would.
 	pub fn hang_or_msf(broadcast: &moq_net::broadcast::Consumer) -> Self {
 		// Hang is asked first.
@@ -442,7 +445,7 @@ impl<E: CatalogExt> Stream for Consumer<E> {
 
 	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		loop {
-			if let State::Fallback { hang, .. } | State::Awaiting { hang } = &mut self.inner
+			if let State::Fallback { hang, .. } | State::Awaiting { hang, .. } = &mut self.inner
 				&& let Poll::Ready((consumer, first)) = hang.poll_first(waiter)
 			{
 				tracing::info!(broadcast = %hang.broadcast.info().path, "hang catalog answered; reading it instead of MSF");
@@ -461,40 +464,45 @@ impl<E: CatalogExt> Stream for Consumer<E> {
 			}
 			let next = match &mut self.inner {
 				State::Primed { .. } => unreachable!("read above"),
-				State::Awaiting { hang } => {
+				State::Awaiting { hang, ended } => {
 					if hang.broadcast.poll_closed(waiter).is_pending() {
 						return Poll::Pending;
 					}
+					// The stream ends as the MSF track did: cleanly, or with its failure.
+					let ended = std::mem::replace(ended, Ok(()));
 					self.inner = State::Closed(CatalogFormat::Msf);
-					return Poll::Ready(Ok(None));
+					return Poll::Ready(ended.map(|()| None));
 				}
-				State::Fallback { msf, hang } => match ready!(msf.poll_next(waiter)) {
-					Ok(Some(catalog)) => {
-						hang.settle();
-						return Poll::Ready(Ok(Some(catalog)));
-					}
-					// The MSF track itself ended or failed: hang may still come while the
-					// broadcast lives.
-					end @ (Ok(None) | Err(crate::Error::Moq(_))) => {
-						match end {
-							Err(err) => tracing::warn!(%err, "MSF catalog track failed; waiting for hang"),
-							_ => tracing::info!("MSF catalog track ended; waiting for hang"),
+				State::Fallback { msf, hang } => {
+					let ended = match ready!(msf.poll_read(waiter)) {
+						super::msf::Read::Catalog(catalog) => {
+							hang.settle();
+							return Poll::Ready(Ok(Some(*catalog)));
 						}
-						let State::Fallback { mut hang, .. } =
-							std::mem::replace(&mut self.inner, State::Closed(CatalogFormat::Msf))
-						else {
-							unreachable!("falling back above");
-						};
-						hang.hurry();
-						self.inner = State::Awaiting { hang };
-						continue;
-					}
-					// One catalog that cannot be read: the next one may be, so MSF stays.
-					Err(err) => {
-						tracing::warn!(%err, "skipping an MSF catalog that cannot be read");
-						continue;
-					}
-				},
+						// One catalog that cannot be read: the next one may be, so MSF stays.
+						super::msf::Read::Unreadable(err) => {
+							tracing::warn!(%err, "skipping an MSF catalog that cannot be read");
+							continue;
+						}
+						super::msf::Read::Ended => {
+							tracing::info!("MSF catalog track ended; waiting for hang");
+							Ok(())
+						}
+						super::msf::Read::Failed(err) => {
+							tracing::warn!(%err, "MSF catalog track failed; waiting for hang");
+							Err(err)
+						}
+					};
+					// Hang may still come while the broadcast lives.
+					let State::Fallback { mut hang, .. } =
+						std::mem::replace(&mut self.inner, State::Closed(CatalogFormat::Msf))
+					else {
+						unreachable!("falling back above");
+					};
+					hang.hurry();
+					self.inner = State::Awaiting { hang, ended };
+					continue;
+				}
 				State::Hang(consumer) => consumer.poll_next(waiter),
 				State::Msf(consumer) => consumer.poll_next(waiter),
 				State::Closed(_) => return Poll::Ready(Ok(None)),
@@ -594,10 +602,13 @@ mod tests {
 		let started = kio::clock::now();
 		let reader = tokio::spawn(async move {
 			let mut names = Vec::new();
-			while let Ok(Some(next)) = consumer.next().await {
-				names.extend(next.value.audio.renditions.into_keys());
-			}
-			(consumer, names)
+			let end = loop {
+				match consumer.next().await {
+					Ok(Some(next)) => names.extend(next.value.audio.renditions.into_keys()),
+					end => break end.map(|_| ()),
+				}
+			};
+			(consumer, names, end)
 		});
 		let mut asked = Vec::new();
 		for _ in 0..10 {
@@ -627,11 +638,12 @@ mod tests {
 
 		// The broadcast closing ends it.
 		drop((requests, broadcast));
-		let (consumer, names) = kio::clock::timeout(std::time::Duration::from_secs(600), reader)
+		let (consumer, names, end) = kio::clock::timeout(std::time::Duration::from_secs(600), reader)
 			.await
 			.expect("the reader ends with the broadcast")
 			.unwrap();
 		assert_eq!(names, ["b"]);
+		assert!(end.is_ok(), "the MSF track ended cleanly, and so does the stream");
 		assert_eq!(consumer.format(), CatalogFormat::Msf);
 	}
 
@@ -869,6 +881,28 @@ mod tests {
 			.unwrap();
 		assert_eq!(recv(&mut read).await, (vec!["h".to_string()], CatalogFormat::Hang));
 		reader.abort();
+	}
+
+	/// A publisher lost while MSF is read, its MSF track failing and then its broadcast closing,
+	/// ends the stream with the failure rather than cleanly.
+	#[tokio::test(start_paused = true)]
+	async fn hang_or_msf_ends_with_the_msf_failure() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let mut subscribing = Subscribing::<()>::hang_or_msf(&broadcast.consume());
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+		let refused = || moq_net::Error::Stream(moq_net::StreamError::NotFound);
+		within!(requests.requested_track()).unwrap().reject(refused());
+		let track = within!(requests.requested_track())
+			.unwrap()
+			.accept(hang::Catalog::default_track_info());
+		let group = track.append_group(msf_catalog("a", 0)).unwrap();
+		let mut consumer = within!(kio::wait(|waiter| subscribing.poll_ok(waiter))).unwrap();
+		within!(consumer.next()).unwrap().expect("the MSF catalog");
+
+		// The publisher drops everything unfinished.
+		drop((group, track, requests, broadcast));
+		assert!(within!(consumer.next()).is_err(), "a lost publisher is a failure");
 	}
 
 	/// A consumer that fell back to MSF still tells the MPEG-TS tracks MSF lists.

@@ -57,47 +57,77 @@ impl<E: CatalogExt> Consumer<E> {
 	/// updates.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
+		Poll::Ready(match ready!(self.poll_read(waiter)) {
+			Read::Catalog(catalog) => Ok(Some(*catalog)),
+			Read::Unreadable(err) | Read::Failed(err) => Err(err),
+			Read::Ended => Ok(None),
+		})
+	}
+
+	/// [`poll_next`](Self::poll_next), telling a catalog that cannot be read, after which the
+	/// track can still be read, from a track that failed.
+	pub(crate) fn poll_read(&mut self, waiter: &kio::Waiter) -> Poll<Read<E>> {
 		// Drain pending groups, keeping only the newest. Remember whether the track is done
 		// so we can distinguish "more groups may arrive" from "no more groups, ever".
 		let track_finished = loop {
 			// Only the newest catalog matters, so a group given up on changes nothing.
-			match self.track.poll_next_group(waiter)? {
-				Poll::Ready(Some(group)) => self.group = Some(group),
-				Poll::Ready(None) => break true,
+			match self.track.poll_next_group(waiter) {
+				Poll::Ready(Ok(Some(group))) => self.group = Some(group),
+				Poll::Ready(Ok(None)) => break true,
+				Poll::Ready(Err(err)) => return Poll::Ready(Read::Failed(err.into())),
 				Poll::Pending => break false,
 			}
 		};
 
 		if let Some(group) = &mut self.group {
-			match ready!(group.poll_read_frame(waiter)?) {
-				Some(frame) => {
+			match ready!(group.poll_read_frame(waiter)) {
+				Ok(Some(frame)) => {
 					self.group = None;
-					let json = std::str::from_utf8(&frame.payload).map_err(|_| Error::InvalidUtf8)?;
-					let mut msf = match moq_msf::Catalog::<E>::from_str(json) {
-						Ok(msf) => msf,
-						Err(err) => {
-							tracing::warn!(error = %err, "failed to parse MSF catalog frame");
-							return Poll::Ready(Err(Error::ParseFrame.into()));
-						}
-					};
-					(self.mpeg2ts, msf.tracks) = msf
-						.tracks
-						.into_iter()
-						.partition(|track| track.packaging == moq_msf::Packaging::Mpeg2ts);
-					let catalog = convert(&msf, &self.track.broadcast().path, self.skip_unsupported_text)?;
-					catalog.check_renditions()?;
-					return Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, frame.timestamp))));
+					return Poll::Ready(match self.convert(&frame) {
+						Ok(catalog) => Read::Catalog(Box::new(moq_json::Timed::new(catalog, frame.timestamp))),
+						Err(err) => Read::Unreadable(err),
+					});
 				}
-				None => self.group = None,
+				Ok(None) => self.group = None,
+				Err(err) => return Poll::Ready(Read::Failed(err.into())),
 			}
 		}
 
-		if track_finished {
-			Poll::Ready(Ok(None))
-		} else {
-			Poll::Pending
+		match track_finished {
+			true => Poll::Ready(Read::Ended),
+			false => Poll::Pending,
 		}
 	}
+
+	/// The catalog `frame` carries, in hang's shape.
+	fn convert(&mut self, frame: &moq_net::frame::Frame) -> Result<Catalog<E>> {
+		let json = std::str::from_utf8(&frame.payload).map_err(|_| Error::InvalidUtf8)?;
+		let mut msf = match moq_msf::Catalog::<E>::from_str(json) {
+			Ok(msf) => msf,
+			Err(err) => {
+				tracing::warn!(error = %err, "failed to parse MSF catalog frame");
+				return Err(Error::ParseFrame.into());
+			}
+		};
+		(self.mpeg2ts, msf.tracks) = msf
+			.tracks
+			.into_iter()
+			.partition(|track| track.packaging == moq_msf::Packaging::Mpeg2ts);
+		let catalog = convert(&msf, &self.track.broadcast().path, self.skip_unsupported_text)?;
+		catalog.check_renditions()?;
+		Ok(catalog)
+	}
+}
+
+/// What [`Consumer::poll_read`] read.
+pub(crate) enum Read<E: CatalogExt> {
+	Catalog(Box<moq_json::Timed<Catalog<E>>>),
+	/// A catalog that cannot be parsed or converted; the next one may be.
+	Unreadable(crate::Error),
+	/// The track ended cleanly.
+	Ended,
+	/// The track itself failed.
+	Failed(crate::Error),
 }
 
 impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {

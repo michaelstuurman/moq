@@ -8,7 +8,7 @@
 
 mod consumer;
 
-pub(crate) use consumer::Consumer;
+pub(crate) use consumer::{Consumer, Read};
 
 #[cfg(test)]
 pub(crate) use consumer::from_msf;
