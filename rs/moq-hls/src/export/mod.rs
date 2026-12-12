@@ -434,7 +434,8 @@ impl Broadcaster {
 	/// would be empty, which players reject).
 	///
 	/// Live broadcasts render a `dynamic` presentation anchored at the catalog's declared
-	/// wall clock (or, absent one, at an anchor estimated from the first segment's arrival); a
+	/// wall clock (or, absent one, at an anchor estimated from the first segment's arrival). The
+	/// first live manifest's anchor holds for the publisher run, whatever the clock does later. A
 	/// finished broadcast renders `static`. `query` propagates to every child URL exactly as
 	/// in [`master_playlist`](Self::master_playlist).
 	///
@@ -501,13 +502,19 @@ impl Broadcaster {
 		// Static only once every representation is final and no init is still building, so
 		// neither a listed nor a pending rendition stops being refreshed early.
 		let finished = !pending && representations().all(|rep| rep.ended);
-		if !finished {
+		if finished {
+			// The live presentation's anchor, if one was rendered, so the last manifest agrees.
+			availability_start = self.renditions.presented().or(availability_start);
+		} else {
 			// A dynamic presentation needs pts 0 anchored to the wall clock. The fallback is
 			// set whenever a segment has been listed.
-			availability_start = availability_start.or_else(|| self.renditions.anchor());
-			if availability_start.is_none() {
+			let Some(chosen) = availability_start.or_else(|| self.renditions.anchor()) else {
 				return Ok(None);
-			}
+			};
+			// The first live manifest's anchor stays, even when the catalog clock appears or
+			// changes later (as on a switch from MSF to hang): a player computes its window from
+			// it. HLS `EXT-X-PROGRAM-DATE-TIME` does follow the clock.
+			availability_start = Some(self.renditions.present(chosen));
 		}
 
 		Ok(Some(mpd::render_manifest(
@@ -3121,6 +3128,79 @@ mod tests {
 			manifest.contains(" availabilityStartTime=\""),
 			"pts 0 is anchored even without a catalog clock"
 		);
+
+		drop((media, catalog, broadcast));
+	}
+
+	// A clock that appears in a later catalog, as on a switch from MSF to hang, times the HLS
+	// playlists from then on, while the live DASH manifest keeps the anchor it first presented
+	// for the rest of the publisher run: a player computes its window from it.
+	#[tokio::test(start_paused = true)]
+	async fn a_later_clock_keeps_the_presented_dash_anchor() {
+		let origin = produce_origin();
+		let broadcast = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+
+		let mut snapshot = joined();
+		snapshot.video.renditions.insert("video0".to_string(), video_config());
+		let mut json = moq_json::snapshot::Config::default();
+		json.deltas = false;
+		let mut catalog = moq_json::snapshot::Producer::new(
+			broadcast
+				.broadcast()
+				.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
+				.unwrap(),
+			json,
+		);
+		catalog.update(&snapshot, moq_net::Timestamp::ZERO).unwrap();
+		let mut media = Gops {
+			track: broadcast.broadcast().create_track("video0", timed()).unwrap(),
+		};
+		for sequence in 0..3 {
+			media.gop(sequence);
+		}
+
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
+		let rendition = broadcaster.rendition(Kind::Video, "video0").expect("video discovered");
+		let _ = kio::clock::timeout(Duration::from_secs(5), rendition.playable()).await;
+		let start = |manifest: &str| {
+			let at = manifest.find(" availabilityStartTime=\"").expect("a dynamic manifest") + 24;
+			manifest[at..at + 24].to_string()
+		};
+		let first = start(&broadcaster.manifest(None).unwrap().expect("manifest renders"));
+
+		// The clock maps pts 0 to 2020-01-01, far from the arrival anchor.
+		snapshot.sync.clock = Some(hang::catalog::Clock::new(moq_net::Timestamp::from_millis(0).unwrap()).unwrap());
+		catalog
+			.update(&snapshot, moq_net::Timestamp::from_millis(1).unwrap())
+			.unwrap();
+		kio::clock::timeout(Duration::from_secs(5), async {
+			while rendition.wall_clock(moq_net::Timestamp::ZERO).is_none() {
+				kio::clock::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("the rendition takes the clock");
+		let playlist = rendition.media_playlist(None).unwrap().expect("playlist renders");
+		assert!(
+			playlist.contains("#EXT-X-PROGRAM-DATE-TIME:2020-01-01T00:00:00.000Z\n"),
+			"HLS follows the clock: {playlist}"
+		);
+		let manifest = broadcaster.manifest(None).unwrap().expect("manifest renders");
+		assert_eq!(start(&manifest), first, "the DASH anchor stays: {manifest}");
+		assert_ne!(first, "2020-01-01T00:00:00.000Z");
+
+		// A new publisher run is a new presentation, which anchors afresh.
+		broadcaster.set_generation(Some("run1")).unwrap();
+		assert!(
+			broadcaster.renditions.presented().is_some(),
+			"the first label is the same run"
+		);
+		broadcaster.set_generation(Some("run2")).unwrap();
+		assert_eq!(broadcaster.renditions.presented(), None);
 
 		drop((media, catalog, broadcast));
 	}

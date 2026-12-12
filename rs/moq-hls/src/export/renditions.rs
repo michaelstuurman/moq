@@ -99,6 +99,10 @@ struct Feed {
 	/// this when the catalog declares no `clock`; set once so reloads see a stable presentation,
 	/// and reset with the publisher run.
 	anchor: Option<Wall>,
+	/// The `availabilityStartTime` of the first live DASH manifest, which every later one keeps:
+	/// a player computes its window from it, so a catalog clock that appears or changes must not
+	/// move it. Reset with the publisher run, like `anchor`.
+	presented: Option<Wall>,
 	/// The publisher run every segment URL carries; late-created renditions inherit it.
 	generation: Option<Arc<str>>,
 	/// The playlist window duration applied on every push (see
@@ -236,6 +240,7 @@ impl Producer {
 					failed: None,
 					cut: false,
 					anchor: None,
+					presented: None,
 					generation: None,
 					window,
 				}),
@@ -278,6 +283,22 @@ impl Producer {
 	/// segment is listed.
 	pub fn anchor(&self) -> Option<Wall> {
 		self.fanout.feed.read().anchor
+	}
+
+	/// The `availabilityStartTime` a live DASH manifest uses: the one already presented this run
+	/// (see [`Feed::presented`]), or else `chosen`, which every later manifest then keeps.
+	pub fn present(&self, chosen: Wall) -> Wall {
+		let mut feed = self
+			.fanout
+			.feed
+			.write()
+			.unwrap_or_else(|_| unreachable!("fanout is open"));
+		*feed.presented.get_or_insert(chosen)
+	}
+
+	/// The `availabilityStartTime` presented this run, if a live manifest was rendered.
+	pub fn presented(&self) -> Option<Wall> {
+		self.fanout.feed.read().presented
 	}
 
 	/// Why the catalog failed, if it did.
@@ -472,6 +493,7 @@ impl Fanout {
 		if restart {
 			feed.discontinuities.restart();
 			feed.anchor = None;
+			feed.presented = None;
 		}
 		feed.targets.retain(|target| {
 			let Some(rendition) = target.upgrade() else {
