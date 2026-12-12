@@ -2435,6 +2435,20 @@ mod tests {
 		assert_eq!(kio::clock::now(), started);
 	}
 
+	// A broadcast that closes while MSF is awaited ends the subscription with hang's refusal,
+	// rather than leaving it waiting.
+	#[tokio::test(start_paused = true)]
+	async fn a_closed_broadcast_ends_the_wait_for_msf() {
+		let (mut subscribing, hang, _msf, live) = asked().await;
+		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		settle().await;
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+
+		drop(live);
+		let answer = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
+		assert!(answer.expect("the close ends the subscription").is_err());
+	}
+
 	// A switch from MSF to hang keeps the listed presentation's grid: hang naming no interval, or
 	// another one than MSF's, does not renumber the segments already listed. Hang naming a
 	// second, different interval is a real change, which applies.

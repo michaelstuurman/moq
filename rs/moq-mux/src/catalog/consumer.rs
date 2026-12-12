@@ -251,9 +251,16 @@ impl<E: CatalogExt> Subscribing<E> {
 		{
 			either.hang = Hang::refused(refused, &either.broadcast);
 		}
-		if let (Hang::Refused { retry, .. }, Answer::Asking(_)) = (&mut either.hang, &either.msf) {
-			// MSF may never answer, so hang is asked again meanwhile.
-			let (hang, first) = ready!(retry.poll_first(waiter));
+		if let (Hang::Refused { retry, error }, Answer::Asking(_)) = (&mut either.hang, &either.msf) {
+			// MSF may never answer, so hang is asked again meanwhile, until the broadcast closes.
+			let Poll::Ready((hang, first)) = retry.poll_first(waiter) else {
+				if either.broadcast.poll_closed(waiter).is_ready() {
+					let error = error.clone();
+					self.pending = Pending::Failed(error.clone());
+					return Poll::Ready(Err(error));
+				}
+				return Poll::Pending;
+			};
 			tracing::info!(broadcast = %either.broadcast.info().path, "hang catalog answered before MSF; reading it");
 			self.pending = Pending::Done;
 			let inner = State::Primed {
