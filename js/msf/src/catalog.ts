@@ -62,10 +62,10 @@ const trackShape = {
 	maxObjSapStartingType: z.optional(z.number()),
 	/**
 	 * The longest any group of this track lasts, in milliseconds (draft-ietf-moq-msf-02, 5.2.26).
-	 * A JSON Number, which the draft does not limit to whole milliseconds. moq-hls reads its
-	 * join interval from it.
+	 * A JSON Number, which the draft does not limit to whole milliseconds, up to the largest exact
+	 * integer, the same bound the Rust reader checks. moq-hls reads its join interval from it.
 	 */
-	maxGroupDuration: z.optional(z.number().check(z.nonnegative())),
+	maxGroupDuration: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
 
 	// Non-standard: maximum delay (ms) between consecutive frames on this track.
 	// The player's buffer must be at least this large to avoid underruns.

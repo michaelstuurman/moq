@@ -19,7 +19,8 @@ test("preserves explicit catalog metadata and rejects negative timing", () => {
 });
 
 test("keeps maxGroupDuration through decode and encode", () => {
-	for (const maxGroupDuration of [2000, 2002.5]) {
+	expect(() => encode({ tracks: [{ name: "v", packaging: "loc", maxGroupDuration: 1e30 }] })).toThrow();
+	for (const maxGroupDuration of [2000, 2002.5, Number.MAX_SAFE_INTEGER]) {
 		const track = { name: "v", packaging: "loc", role: "video", maxGroupDuration };
 		const catalog = decode(encodeJson({ version: "draft-01", tracks: [track] }));
 		expect(catalog.tracks[0]?.maxGroupDuration).toBe(maxGroupDuration);

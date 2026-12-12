@@ -217,11 +217,10 @@ pub struct Track {
 	/// The longest any group of this track lasts (MSF `maxGroupDuration`).
 	///
 	/// Serialized as a JSON number of whole milliseconds, rounded up: a maximum must not fall
-	/// below the group it bounds. Read from any non-negative JSON number, fractions included, as
-	/// draft-ietf-moq-msf-02 section 5.2.26 allows. A value that is not one, such as a string or a
-	/// negative number, is read as absent rather than failing the catalog.
-	#[serde_as(as = "CeilMillis")]
-	#[serde(default)]
+	/// below the group it bounds. Read from a JSON number of milliseconds, fractions included, as
+	/// draft-ietf-moq-msf-02 section 5.2.26 allows, from zero up to 2^53 - 1 (JavaScript's largest
+	/// exact integer). Any other value fails the catalog, as for [`jitter`](Self::jitter).
+	#[serde_as(as = "Option<CeilMillis>")]
 	pub max_group_duration: Option<Duration>,
 
 	/// Jitter (non-standard extension; not in the MSF/CMSF drafts).
@@ -725,34 +724,33 @@ impl<'de> Deserialize<'de> for Role {
 	}
 }
 
-/// An optional duration in milliseconds: written as whole milliseconds rounded up, read from any
-/// non-negative JSON number, and read as absent from anything else.
+/// A duration in milliseconds: written as whole milliseconds rounded up, read from a JSON number
+/// from zero up to 2^53 - 1, fractions included.
 struct CeilMillis;
 
-impl serde_with::SerializeAs<Option<Duration>> for CeilMillis {
-	fn serialize_as<S: serde::Serializer>(duration: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error> {
-		match duration {
-			Some(duration) => {
-				let millis = duration.as_nanos().div_ceil(1_000_000);
-				serializer.serialize_u64(u64::try_from(millis).unwrap_or(u64::MAX))
-			}
-			None => serializer.serialize_none(),
-		}
+/// The largest number of milliseconds read: JavaScript's largest exact integer, the same bound
+/// `@moq/msf` checks.
+const MAX_MILLIS: f64 = 9_007_199_254_740_991.0;
+
+impl serde_with::SerializeAs<Duration> for CeilMillis {
+	fn serialize_as<S: serde::Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+		let millis = duration.as_nanos().div_ceil(1_000_000);
+		serializer.serialize_u64(u64::try_from(millis).unwrap_or(u64::MAX))
 	}
 }
 
-impl<'de> serde_with::DeserializeAs<'de, Option<Duration>> for CeilMillis {
-	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
-		#[derive(Deserialize)]
-		#[serde(untagged)]
-		enum Raw {
-			Number(f64),
-			Other(serde::de::IgnoredAny),
+impl<'de> serde_with::DeserializeAs<'de, Duration> for CeilMillis {
+	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+		let millis = f64::deserialize(deserializer)?;
+		if !(0.0..=MAX_MILLIS).contains(&millis) {
+			return Err(serde::de::Error::custom(format_args!(
+				"maxGroupDuration must be between 0 and {MAX_MILLIS} milliseconds, not {millis}"
+			)));
 		}
-		Ok(match Raw::deserialize(deserializer)? {
-			Raw::Number(millis) if millis >= 0.0 => Duration::try_from_secs_f64(millis / 1_000.0).ok(),
-			_ => None,
-		})
+		// Whole milliseconds exactly, and the fraction to the nanosecond.
+		let whole = millis.trunc();
+		let nanos = ((millis - whole) * 1_000_000.0).round();
+		Ok(Duration::from_millis(whole as u64) + Duration::from_nanos(nanos as u64))
 	}
 }
 
@@ -1166,23 +1164,25 @@ mod test {
 		assert!(parsed.to_json().unwrap().contains(r#""maxGroupDuration":2000"#));
 	}
 
-	// Any non-negative number is read, a fraction included; anything else is read as absent and
-	// leaves the rest of the catalog alone.
+	// A number from zero up to 2^53 - 1 is read, a fraction included; anything else fails the
+	// catalog, as it does for jitter, and as `@moq/msf` does.
 	#[test]
 	fn max_group_duration_reads_numbers_only() {
-		for (value, read) in [
-			("2000.4", Some(Duration::from_micros(2_000_400))),
-			("0", Some(Duration::ZERO)),
-			("\"2000\"", None),
-			("-1", None),
-			("1e30", None),
-			("null", None),
-		] {
+		let parse = |value: &str| {
 			let json = format!(
 				r#"{{"version":"draft-01","tracks":[{{"name":"video","packaging":"loc","maxGroupDuration":{value}}}]}}"#
 			);
-			let parsed = Catalog::<()>::from_str(&json).unwrap_or_else(|err| panic!("{value}: {err}"));
-			assert_eq!(parsed.tracks[0].max_group_duration, read, "{value}");
+			Catalog::<()>::from_str(&json).map(|catalog| catalog.tracks[0].max_group_duration)
+		};
+		assert_eq!(parse("2000.4").unwrap(), Some(Duration::from_micros(2_000_400)));
+		assert_eq!(parse("0").unwrap(), Some(Duration::ZERO));
+		assert_eq!(
+			parse("9007199254740991").unwrap(),
+			Some(Duration::from_millis(9_007_199_254_740_991))
+		);
+		assert_eq!(parse("null").unwrap(), None, "as for jitter");
+		for value in ["\"2000\"", "-1", "1e30", "true"] {
+			assert!(parse(value).is_err(), "{value}");
 		}
 	}
 
