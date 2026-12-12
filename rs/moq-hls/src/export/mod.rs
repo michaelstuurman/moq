@@ -602,6 +602,21 @@ struct WatchCatalog {
 	/// The next retry's backoff, before jitter.
 	delay: Duration,
 	state: Watch,
+	/// The encoding and join interval of the last catalog synced.
+	last: Option<(catalog::CatalogFormat, Option<Duration>)>,
+	/// The join interval kept after a switch from MSF to hang (see [`Promoted`]).
+	promoted: Option<Promoted>,
+}
+
+/// The join interval a root broadcast keeps after switching from MSF to hang while segments are
+/// listed: the same media on hang's grid would number its segments differently, so the
+/// presentation keeps MSF's grid. It lets go once hang names an interval other than the one it
+/// named first, a real change of grid, or once no segment is listed, as after a new publisher
+/// run.
+struct Promoted {
+	kept: Duration,
+	/// The interval hang named first after the switch, once it named one.
+	named: Option<Duration>,
 }
 
 #[allow(
@@ -643,6 +658,8 @@ impl WatchCatalog {
 			broadcast,
 			delay: CATALOG_RETRY_MIN,
 			state,
+			last: None,
+			promoted: None,
 		}
 	}
 
@@ -674,6 +691,11 @@ impl WatchCatalog {
 
 	/// Reconcile the renditions with `catalog`.
 	fn sync(&mut self, mut catalog: catalog::hang::Catalog) {
+		if let (Role::Root(_), Watch::Reading { consumer, .. }) = (&self.role, &self.state) {
+			let format = consumer.format();
+			self.keep_grid(format, &mut catalog);
+			self.last = Some((format, catalog.sync.interval));
+		}
 		match &self.role {
 			Role::Root(Some(include)) => include.sync(&self.source, &catalog),
 			Role::Root(None) => {}
@@ -683,6 +705,30 @@ impl WatchCatalog {
 		if let (Role::Include(_), Watch::Reading { latest, .. }) = (&self.role, &mut self.state) {
 			*latest = Some(catalog);
 		}
+	}
+
+	/// Keep the listed presentation's join interval across a switch from MSF to hang (see
+	/// [`Promoted`]).
+	fn keep_grid(&mut self, format: catalog::CatalogFormat, catalog: &mut catalog::hang::Catalog) {
+		let listed = self.renditions.anchor().is_some();
+		if let (Some((catalog::CatalogFormat::Msf, Some(kept))), catalog::CatalogFormat::Hang) = (self.last, format) {
+			self.promoted = Some(Promoted { kept, named: None });
+		}
+		let Some(promoted) = &mut self.promoted else {
+			return;
+		};
+		let named = catalog.sync.interval;
+		let changed = matches!((promoted.named, named), (Some(first), Some(now)) if first != now);
+		if !listed || changed {
+			tracing::debug!(?named, "hang's own join interval applies from here");
+			self.promoted = None;
+			return;
+		}
+		promoted.named = promoted.named.or(named);
+		if named != Some(promoted.kept) {
+			tracing::debug!(kept = ?promoted.kept, ?named, "keeping the join interval read from MSF");
+		}
+		catalog.sync.interval = Some(promoted.kept);
 	}
 
 	/// Record the catalog's end in the renditions.
@@ -2377,6 +2423,175 @@ mod tests {
 		let answer = kio::wait(|waiter| subscribing.poll_ok(waiter)).await;
 		assert!(answer.is_err());
 		assert_eq!(kio::clock::now(), started);
+	}
+
+	// A switch from MSF to hang keeps the listed presentation's grid: hang naming no interval, or
+	// another one than MSF's, does not renumber the segments already listed. Hang naming a
+	// second, different interval is a real change, which applies.
+	#[tokio::test(start_paused = true)]
+	async fn a_switch_to_hang_keeps_the_listed_grid() {
+		let origin = produce_origin();
+		let route = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let mut requests = route.broadcast().requests();
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		let mut others = Vec::new();
+		let mut next = async |name: &str| loop {
+			let request = kio::clock::timeout(Duration::from_secs(60), requests.requested_track())
+				.await
+				.unwrap_or_else(|_| panic!("{name} is asked"))
+				.unwrap();
+			match request.name() == name {
+				true => break request,
+				false => others.push(request),
+			}
+		};
+		let refused = || moq_net::Error::Stream(moq_net::StreamError::NotFound);
+
+		next(hang::Catalog::DEFAULT_NAME).await.reject(refused());
+		let msf = next("catalog").await.accept(hang::Catalog::default_track_info());
+		let json = r#"{"version":"draft-01","tracks":[{"name":"video0","packaging":"legacy","isLive":true,
+			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000}]}"#;
+		let _group = msf
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+		let mut media = Gops {
+			track: next("video0").await.accept(timed()),
+		};
+		for index in 0..=60 {
+			media.gop(index);
+		}
+		let listed = broadcaster.rendition(Kind::Video, "video0").expect("read from MSF");
+		until_listed(&listed, 3).await;
+		assert_eq!(listed.interval(), INTERVAL);
+
+		// Hang answers a retry, first without an interval, then naming 4 s, both on a clock.
+		let retried = next(hang::Catalog::DEFAULT_NAME).await;
+		let mut json = moq_json::snapshot::Config::default();
+		json.deltas = false;
+		let mut catalog = moq_json::snapshot::Producer::new(retried.accept(hang::Catalog::default_track_info()), json);
+		let mut snapshot = moq_mux::catalog::hang::Catalog::<()>::default();
+		snapshot.sync.clock = Some(hang::catalog::Clock::new(moq_net::Timestamp::from_millis(0).unwrap()).unwrap());
+		snapshot.video.renditions.insert("video0".to_string(), video_config());
+		catalog
+			.update(&snapshot, moq_net::Timestamp::from_millis(120_000).unwrap())
+			.unwrap();
+		let hanged = async |broadcaster: &Broadcaster, check: &dyn Fn(&Rendition) -> bool| {
+			kio::clock::timeout(Duration::from_secs(5), async {
+				loop {
+					if let Some(rendition) = broadcaster.rendition(Kind::Video, "video0")
+						&& check(&rendition)
+					{
+						break rendition;
+					}
+					kio::clock::sleep(Duration::from_millis(10)).await;
+				}
+			})
+			.await
+			.expect("the hang catalog is synced")
+		};
+		let switched = hanged(&broadcaster, &|rendition| {
+			rendition.wall_clock(moq_net::Timestamp::ZERO).is_some()
+		})
+		.await;
+		assert!(Arc::ptr_eq(&switched, &listed), "no interval: the grid stays");
+		snapshot.sync.interval = Some(Duration::from_secs(4));
+		catalog
+			.update(&snapshot, moq_net::Timestamp::from_millis(121_000).unwrap())
+			.unwrap();
+		settle().await;
+		let kept = broadcaster.rendition(Kind::Video, "video0").unwrap();
+		assert!(Arc::ptr_eq(&kept, &listed), "4 s after 2 s from MSF: the grid stays");
+		assert_eq!(kept.interval(), INTERVAL);
+
+		// The segments go on numbering one after another.
+		let before = kept.snapshot().segments.last().unwrap().segment;
+		for index in 61..=63 {
+			media.gop(index);
+		}
+		kio::clock::timeout(Duration::from_secs(5), async {
+			while kept.snapshot().segments.last().unwrap().segment < before + 2 {
+				kio::clock::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("new segments are listed");
+		let segments = kept.snapshot().segments;
+		for pair in segments.windows(2) {
+			assert_eq!(pair[1].segment, pair[0].segment + 1, "no gap");
+			assert!(!pair[1].discontinuity);
+		}
+
+		// Hang naming another interval after 4 s changes the grid.
+		snapshot.sync.interval = Some(Duration::from_secs(6));
+		catalog
+			.update(&snapshot, moq_net::Timestamp::from_millis(128_000).unwrap())
+			.unwrap();
+		let changed = hanged(&broadcaster, &|rendition| {
+			rendition.interval() == Duration::from_secs(6)
+		})
+		.await;
+		assert!(!Arc::ptr_eq(&changed, &listed));
+		drop(others);
+	}
+
+	// A switch before any segment is listed has no presentation to keep: hang's grid applies.
+	#[tokio::test(start_paused = true)]
+	async fn a_switch_before_any_segment_takes_hangs_grid() {
+		let origin = produce_origin();
+		let route = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let mut requests = route.broadcast().requests();
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		let mut others = Vec::new();
+		let mut next = async |name: &str| loop {
+			let request = kio::clock::timeout(Duration::from_secs(60), requests.requested_track())
+				.await
+				.unwrap_or_else(|_| panic!("{name} is asked"))
+				.unwrap();
+			match request.name() == name {
+				true => break request,
+				false => others.push(request),
+			}
+		};
+		next(hang::Catalog::DEFAULT_NAME)
+			.await
+			.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		let msf = next("catalog").await.accept(hang::Catalog::default_track_info());
+		let json = r#"{"version":"draft-01","tracks":[{"name":"video0","packaging":"legacy","isLive":true,
+			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000}]}"#;
+		let _group = msf
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+		let _video0 = next("video0").await;
+		assert_eq!(
+			broadcaster.rendition(Kind::Video, "video0").unwrap().interval(),
+			INTERVAL
+		);
+
+		let retried = next(hang::Catalog::DEFAULT_NAME).await;
+		let mut json = moq_json::snapshot::Config::default();
+		json.deltas = false;
+		let mut catalog = moq_json::snapshot::Producer::new(retried.accept(hang::Catalog::default_track_info()), json);
+		let mut snapshot = moq_mux::catalog::hang::Catalog::<()>::default();
+		snapshot.sync.interval = Some(Duration::from_secs(4));
+		snapshot.video.renditions.insert("video0".to_string(), video_config());
+		catalog.update(&snapshot, moq_net::Timestamp::ZERO).unwrap();
+		kio::clock::timeout(Duration::from_secs(5), async {
+			while broadcaster
+				.rendition(Kind::Video, "video0")
+				.is_none_or(|rendition| rendition.interval() != Duration::from_secs(4))
+			{
+				kio::clock::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("hang's interval applies");
+		drop(others);
 	}
 
 	// An MSF catalog track that fails while the broadcast lives leaves what it listed in place,

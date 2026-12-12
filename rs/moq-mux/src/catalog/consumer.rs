@@ -19,7 +19,8 @@ use super::{CatalogFormat, Stream};
 ///
 /// Reaching EOF releases the subscription and decoder while retaining its format.
 ///
-/// Drive it through the [`Stream`] trait; its encoding and ended state stay private.
+/// Drive it through the [`Stream`] trait; [`format`](Self::format) tells which encoding it reads,
+/// while its ended state stays private.
 ///
 /// ```compile_fail
 /// use moq_mux::catalog::{CatalogFormat, Consumer};
@@ -65,7 +66,10 @@ impl<E: CatalogExt> Consumer<E> {
 		}
 	}
 
-	pub(crate) fn format(&self) -> CatalogFormat {
+	/// The encoding read now: the one the last snapshot came from, and after the end, the one it
+	/// ended in. A consumer from [`Subscribing::hang_or_msf`] reads [`CatalogFormat::Msf`] until
+	/// it switches to [`CatalogFormat::Hang`].
+	pub fn format(&self) -> CatalogFormat {
 		match &self.inner {
 			State::Hang(_) | State::Primed { .. } => CatalogFormat::Hang,
 			State::Msf(_) | State::Fallback { .. } | State::Awaiting { .. } => CatalogFormat::Msf,
