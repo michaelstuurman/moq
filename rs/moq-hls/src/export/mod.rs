@@ -2379,6 +2379,51 @@ mod tests {
 		assert_eq!(kio::clock::now(), started);
 	}
 
+	// An MSF catalog track that fails while the broadcast lives leaves what it listed in place,
+	// and the exporter keeps asking for hang instead of ending.
+	#[tokio::test(start_paused = true)]
+	async fn a_failed_msf_catalog_keeps_its_renditions_while_hang_is_asked() {
+		let origin = produce_origin();
+		let route = origin
+			.route("live", moq_net::origin::RouteOptions::default())
+			.expect("publish allowed");
+		settle().await;
+		let mut requests = route.broadcast().requests();
+		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
+		let mut others = Vec::new();
+		let mut next = async |name: &str| loop {
+			let request = kio::clock::timeout(Duration::from_secs(60), requests.requested_track())
+				.await
+				.unwrap_or_else(|_| panic!("{name} is asked"))
+				.unwrap();
+			match request.name() == name {
+				true => break request,
+				false => others.push(request),
+			}
+		};
+		let refused = || moq_net::Error::Stream(moq_net::StreamError::NotFound);
+
+		next(hang::Catalog::DEFAULT_NAME).await.reject(refused());
+		let msf = next("catalog").await.accept(hang::Catalog::default_track_info());
+		let json = r#"{"version":"draft-01","tracks":[{"name":"video0","packaging":"legacy","isLive":true,
+			"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000}]}"#;
+		let group = msf
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from(json)))
+			.unwrap();
+		let _video0 = next("video0").await;
+		let listed = broadcaster.rendition(Kind::Video, "video0").expect("read from MSF");
+
+		// The publisher drops the MSF track and refuses it when asked again.
+		drop((group, msf));
+		next("catalog").await.reject(refused());
+		next(hang::Catalog::DEFAULT_NAME).await.reject(refused());
+		next(hang::Catalog::DEFAULT_NAME).await.reject(refused());
+		let still = broadcaster.rendition(Kind::Video, "video0").expect("still listed");
+		assert!(Arc::ptr_eq(&still, &listed));
+		assert!(broadcaster.renditions.failure().is_none(), "the export did not fail");
+		drop(others);
+	}
+
 	// A hang catalog refused for a moment, while MSF answers, is asked again: once it is there,
 	// it replaces the MSF one, so the exporter is not stuck on what MSF carries. A rendition both
 	// name keeps its window and takes hang's clock, so its playlist gets EXT-X-PROGRAM-DATE-TIME
