@@ -4588,6 +4588,7 @@ dependencies = [
  "objc2-av-foundation",
  "objc2-foundation 0.3.2",
  "proptest",
+ "rand 0.10.4",
  "roxmltree",
  "rustc-hash 2.1.4",
  "scuffle-av1",

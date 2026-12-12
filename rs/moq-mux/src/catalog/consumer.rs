@@ -170,7 +170,8 @@ impl<E: CatalogExt> Subscribing<E> {
 	/// A consumer reading MSF keeps asking for hang, after 1 s and then twice as long after each
 	/// refusal: a refusal may only mean the hang catalog did not exist yet. The wait grows to
 	/// five minutes once MSF has shown a catalog, and stays at most five seconds while it has
-	/// not, since there is nothing to serve. It switches once a retried hang track yields its
+	/// not, since there is nothing to serve. Each wait is cut by up to half at random, so readers
+	/// refused together do not ask again together. It switches once a retried hang track yields its
 	/// first catalog, which is then its next one, with the sections MSF does not carry, such as
 	/// `sync` and `include`. A retry that fails or ends without a catalog leaves MSF in charge.
 	///
@@ -385,7 +386,7 @@ impl<E: CatalogExt> Retry<E> {
 			broadcast,
 			delay: HANG_RETRY_MIN,
 			max: HANG_RETRY_IDLE_MAX,
-			state: Retrying::Waiting(Box::new(kio::clock::sleep(HANG_RETRY_MIN))),
+			state: Retrying::Waiting(Box::new(kio::clock::sleep(jitter(HANG_RETRY_MIN)))),
 		}
 	}
 
@@ -400,7 +401,7 @@ impl<E: CatalogExt> Retry<E> {
 		self.max = HANG_RETRY_IDLE_MAX;
 		self.delay = self.delay.min(self.max);
 		if let Retrying::Waiting(_) = self.state {
-			self.state = Retrying::Waiting(Box::new(kio::clock::sleep(self.delay)));
+			self.state = Retrying::Waiting(Box::new(kio::clock::sleep(jitter(self.delay))));
 		}
 	}
 
@@ -434,8 +435,15 @@ impl<E: CatalogExt> Retry<E> {
 	/// Wait the next delay, doubled after each refusal up to the current maximum.
 	fn wait(&mut self) -> Retrying<E> {
 		self.delay = (self.delay * 2).min(self.max);
-		Retrying::Waiting(Box::new(kio::clock::sleep(self.delay)))
+		Retrying::Waiting(Box::new(kio::clock::sleep(jitter(self.delay))))
 	}
+}
+
+/// Somewhere from half of `delay` up to `delay`, so readers refused together do not ask again
+/// together.
+fn jitter(delay: Duration) -> Duration {
+	use rand::RngExt;
+	delay.mul_f64(0.5 + kio::clock::rng().random::<f64>() / 2.0)
 }
 
 impl<E: CatalogExt> kio::Task for Subscribing<E> {
@@ -584,6 +592,16 @@ mod tests {
 	}
 
 	/// An MSF catalog in a frame of its own group, at `at` milliseconds, naming one audio track.
+	/// Assert each gap is a jittered wait of the delay beside it, in seconds: from half of it up
+	/// to all of it.
+	fn assert_backoff(gaps: &[std::time::Duration], delays: &[u64]) {
+		assert_eq!(gaps.len(), delays.len(), "{gaps:?}");
+		for (gap, delay) in gaps.iter().zip(delays) {
+			let delay = std::time::Duration::from_secs(*delay);
+			assert!(*gap >= delay / 2 && *gap <= delay, "{gaps:?} against {delays:?}");
+		}
+	}
+
 	fn msf_catalog(name: &str, at: u64) -> moq_net::frame::Frame {
 		let json = format!(
 			r#"{{"version":"draft-01","tracks":[{{"name":"{name}","packaging":"loc","role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2"}}]}}"#
@@ -592,8 +610,8 @@ mod tests {
 	}
 
 	/// A broadcast with only MSF is read from MSF for as long as hang is refused. Hang is asked
-	/// again one request at a time, 1 s after the first refusal and then twice as long after each
-	/// one, up to five minutes apart: the last two are 256 s and 300 s apart. Once the MSF track
+	/// again one request at a time, about 1 s after the first refusal and then twice as long
+	/// after each one, up to five minutes apart, each wait cut by up to half for jitter. Once the MSF track
 	/// ends, hang is asked within five seconds, and only the broadcast closing ends the stream.
 	#[tokio::test(start_paused = true)]
 	async fn hang_or_msf_keeps_reading_msf_while_hang_is_refused() {
@@ -633,17 +651,22 @@ mod tests {
 			};
 			(consumer, names, end)
 		});
-		let mut asked = Vec::new();
+		let mut gaps = Vec::new();
+		let mut last = started;
 		for _ in 0..10 {
 			let retry = kio::clock::timeout(std::time::Duration::from_secs(600), requests.requested_track())
 				.await
 				.expect("hang is asked again")
 				.unwrap();
 			assert_eq!(retry.name(), hang::Catalog::DEFAULT_NAME);
-			asked.push(kio::clock::now().saturating_duration_since(started).as_secs());
+			gaps.push(kio::clock::now().saturating_duration_since(last));
+			last = kio::clock::now();
 			retry.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		}
-		assert_eq!(asked, [1, 3, 7, 15, 31, 63, 127, 255, 511, 811]);
+		let delays = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300];
+		assert_backoff(&gaps, &delays);
+		let full = |(gap, delay): (&std::time::Duration, &u64)| *gap == std::time::Duration::from_secs(*delay);
+		assert!(!gaps.iter().zip(&delays).all(full), "the waits are jittered: {gaps:?}");
 
 		// MSF is still what is read after all those refusals.
 		let _second = track.append_group(msf_catalog("b", 900_000)).unwrap();
@@ -761,11 +784,15 @@ mod tests {
 
 		let first = next!(requests).await.expect("hang is asked again").unwrap();
 		assert_eq!(first.name(), hang::Catalog::DEFAULT_NAME);
-		assert_eq!(kio::clock::now().saturating_duration_since(started).as_secs(), 1);
+		let at = kio::clock::now();
 		first.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 
 		let second = next!(requests).await.expect("hang is asked a third time").unwrap();
-		assert_eq!(kio::clock::now().saturating_duration_since(started).as_secs(), 3);
+		let gaps = [
+			at.saturating_duration_since(started),
+			kio::clock::now().saturating_duration_since(at),
+		];
+		assert_backoff(&gaps, &[1, 2]);
 		let mut json = moq_json::snapshot::Config::default();
 		json.deltas = false;
 		let mut hang = moq_json::snapshot::Producer::new(second.accept(hang::Catalog::default_track_info()), json);
@@ -803,10 +830,11 @@ mod tests {
 		next!(requests).await.unwrap().unwrap().reject(reject.clone());
 		let msf = next!(requests).await.unwrap().unwrap();
 		next!(requests).await.unwrap().unwrap().reject(reject.clone());
-		assert_eq!(kio::clock::now().saturating_duration_since(started).as_secs(), 1);
+		let first = kio::clock::now();
+		assert_backoff(&[first.saturating_duration_since(started)], &[1]);
 
-		// MSF answers right after the first retry is refused. Starting over would ask again at
-		// 2 s; going on asks at 3 s.
+		// MSF answers right after the first retry is refused. Starting over would ask again
+		// within 1 s; going on waits 1 to 2 s.
 		let msf = msf.accept(hang::Catalog::default_track_info());
 		let _group = msf.append_group(msf_catalog("a", 1_000)).unwrap();
 		let mut consumer = kio::clock::timeout(std::time::Duration::from_secs(600), resolved)
@@ -817,11 +845,7 @@ mod tests {
 		assert_eq!(consumer.format(), CatalogFormat::Msf);
 		let reader = tokio::spawn(async move { while let Ok(Some(_)) = consumer.next().await {} });
 		next!(requests).await.expect("hang is asked again").unwrap();
-		assert_eq!(
-			kio::clock::now().saturating_duration_since(started).as_secs(),
-			3,
-			"the second retry, 2 s after the first"
-		);
+		assert_backoff(&[kio::clock::now().saturating_duration_since(first)], &[2]);
 		reader.abort();
 	}
 
@@ -867,15 +891,16 @@ mod tests {
 
 		// The unreadable catalog is skipped. With nothing shown, hang is asked again at most five
 		// seconds apart.
-		let started = kio::clock::now();
-		let mut asked = Vec::new();
+		let mut last = kio::clock::now();
+		let mut gaps = Vec::new();
 		for _ in 0..4 {
 			let retry = next!(requests).await.expect("hang is asked again").unwrap();
 			assert_eq!(retry.name(), hang::Catalog::DEFAULT_NAME);
-			asked.push(kio::clock::now().saturating_duration_since(started).as_secs());
+			gaps.push(kio::clock::now().saturating_duration_since(last));
+			last = kio::clock::now();
 			retry.reject(reject());
 		}
-		assert_eq!(asked, [1, 3, 7, 12]);
+		assert_backoff(&gaps, &[1, 2, 4, 5]);
 		assert!(!reader.is_finished(), "an unreadable catalog does not end the stream");
 
 		// The next one is read.
