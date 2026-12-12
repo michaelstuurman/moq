@@ -464,6 +464,22 @@ impl<E: CatalogExt> Stream for Consumer<E> {
 mod tests {
 	use super::*;
 
+	/// `$future`, failing the test after ten minutes instead of hanging it.
+	macro_rules! within {
+		($future:expr) => {
+			kio::clock::timeout(std::time::Duration::from_secs(600), $future)
+				.await
+				.expect("the test waited ten minutes")
+		};
+	}
+
+	/// The next track requested of the broadcast, failing the test after ten minutes.
+	macro_rules! next {
+		($requests:expr) => {
+			kio::clock::timeout(std::time::Duration::from_secs(600), $requests.requested_track())
+		};
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn eof_releases_each_catalog_subscription() {
 		for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
@@ -478,13 +494,13 @@ mod tests {
 			let mut consumer = Consumer::<()>::new(&broadcast.consume(), format).await.unwrap();
 			assert!(track.subscription().is_some(), "{format:?}: subscribed");
 			drop(track.clone().finish().unwrap());
-			assert!(consumer.next().await.unwrap().is_none());
+			assert!(within!(consumer.next()).unwrap().is_none());
 			assert!(
 				track.subscription().is_none(),
 				"{format:?}: EOF must release its subscriber"
 			);
 			assert_eq!(consumer.format(), format);
-			assert!(consumer.next().await.unwrap().is_none());
+			assert!(within!(consumer.next()).unwrap().is_none());
 		}
 	}
 
@@ -506,8 +522,8 @@ mod tests {
 		let mut requests = broadcast.requests();
 		let mut subscribing = Subscribing::<()>::hang_or_msf(&broadcast.consume());
 		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
-		let hang = requests.requested_track().await.unwrap();
-		let msf = requests.requested_track().await.unwrap();
+		let hang = within!(requests.requested_track()).unwrap();
+		let msf = within!(requests.requested_track()).unwrap();
 		assert_eq!(
 			(hang.name(), msf.name()),
 			(hang::Catalog::DEFAULT_NAME, moq_msf::DEFAULT_NAME)
@@ -515,12 +531,10 @@ mod tests {
 		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		let track = msf.accept(hang::Catalog::default_track_info());
 		let _first = track.append_group(msf_catalog("a", 0)).unwrap();
-		let mut consumer = kio::wait(|waiter| subscribing.poll_ok(waiter)).await.unwrap();
+		let mut consumer = within!(kio::wait(|waiter| subscribing.poll_ok(waiter))).unwrap();
 		assert_eq!(consumer.format(), CatalogFormat::Msf);
 		assert!(
-			consumer
-				.next()
-				.await
+			within!(consumer.next())
 				.unwrap()
 				.unwrap()
 				.value
@@ -592,7 +606,7 @@ mod tests {
 			.unwrap()
 			.accept(hang::Catalog::default_track_info());
 		let _first = msf.append_group(msf_catalog("a", 0)).unwrap();
-		let mut consumer = kio::wait(|waiter| subscribing.poll_ok(waiter)).await.unwrap();
+		let mut consumer = within!(kio::wait(|waiter| subscribing.poll_ok(waiter))).unwrap();
 		// Read on its own task, since a retry is only asked while the consumer is polled. A read
 		// that never comes fails the test instead of hanging it.
 		async fn recv<T>(read: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T {
@@ -639,13 +653,6 @@ mod tests {
 		assert_eq!(recv(&mut read).await, (vec!["h".to_string()], CatalogFormat::Hang));
 		assert!(msf.subscription().is_none(), "the MSF track is let go");
 		reader.abort();
-	}
-
-	/// The next track requested of the broadcast, failing the test after ten minutes.
-	macro_rules! next {
-		($requests:expr) => {
-			kio::clock::timeout(std::time::Duration::from_secs(600), $requests.requested_track())
-		};
 	}
 
 	/// A publisher that leaves the MSF request unanswered does not hold hang back: hang is asked
@@ -814,6 +821,32 @@ mod tests {
 			.unwrap();
 		assert_eq!(recv(&mut read).await, (vec!["h".to_string()], CatalogFormat::Hang));
 		reader.abort();
+	}
+
+	/// A consumer that fell back to MSF still tells the MPEG-TS tracks MSF lists.
+	#[tokio::test(start_paused = true)]
+	async fn hang_or_msf_keeps_the_mpeg2ts_tracks_of_msf() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let mut subscribing = Subscribing::<()>::hang_or_msf(&broadcast.consume());
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+		within!(requests.requested_track())
+			.unwrap()
+			.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		let track = within!(requests.requested_track())
+			.unwrap()
+			.accept(hang::Catalog::default_track_info());
+		let json = r#"{"version":"draft-01","tracks":[{"name":"ts","packaging":"mpeg2ts"}]}"#;
+		let _group = track
+			.append_group(moq_net::frame::Frame::new(
+				moq_net::Timestamp::ZERO,
+				bytes::Bytes::from(json),
+			))
+			.unwrap();
+		let mut consumer = within!(kio::wait(|waiter| subscribing.poll_ok(waiter))).unwrap();
+		within!(consumer.next()).unwrap().expect("the MSF catalog");
+		assert_eq!(consumer.format(), CatalogFormat::Msf);
+		assert_eq!(consumer.mpeg2ts().len(), 1);
 	}
 
 	/// Either encoding yields a snapshot at the timestamp the producer stamped it with.

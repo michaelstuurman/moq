@@ -679,6 +679,17 @@ mod test {
 		]);
 		let catalog = from_msf(&msf, &moq_net::Path::empty()).unwrap();
 		assert_eq!(catalog.sync.interval, Some(Duration::from_secs(2)));
+
+		// Nor does one replaced by a track that is skipped.
+		let mut skipped = moq_msf::Track::new("long", moq_msf::Packaging::Loc);
+		skipped.max_group_duration = Some(Duration::from_secs(10));
+		let msf = moq_msf::Catalog::<()>::new(vec![
+			track("long", moq_msf::Role::Video, "vp8", Some(10_000)),
+			track("video", moq_msf::Role::Video, "vp8", Some(2_000)),
+			skipped,
+		]);
+		let catalog = from_msf(&msf, &moq_net::Path::empty()).unwrap();
+		assert_eq!(catalog.sync.interval, Some(Duration::from_secs(2)));
 	}
 
 	#[test]

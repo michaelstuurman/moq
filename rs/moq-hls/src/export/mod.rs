@@ -2355,25 +2355,35 @@ mod tests {
 
 	/// A broadcast that answers its catalog requests by hand: the subscription, then the hang and
 	/// the MSF request.
+	/// The broadcast, kept open with its request queue for as long as the test holds it.
+	type Live = (moq_net::broadcast::Producer, moq_net::broadcast::Requests);
+
 	async fn asked() -> (
 		catalog::Subscribing<()>,
 		moq_net::track::Request,
 		moq_net::track::Request,
+		Live,
 	) {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
 		let mut subscribing = subscribe_catalog(&broadcast.consume());
 		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
-		let hang = requests.requested_track().await.unwrap();
-		let msf = requests.requested_track().await.unwrap();
+		let mut next = async || {
+			kio::clock::timeout(Duration::from_secs(5), requests.requested_track())
+				.await
+				.expect("a catalog is asked")
+				.unwrap()
+		};
+		let hang = next().await;
+		let msf = next().await;
 		assert_eq!((hang.name(), msf.name()), (hang::Catalog::DEFAULT_NAME, "catalog"));
-		(subscribing, hang, msf)
+		(subscribing, hang, msf, (broadcast, requests))
 	}
 
 	// An MSF catalog that answers first waits for hang's refusal, and is then the one read.
 	#[tokio::test(start_paused = true)]
 	async fn an_msf_catalog_waits_for_the_hang_refusal() {
-		let (mut subscribing, hang, msf) = asked().await;
+		let (mut subscribing, hang, msf, _live) = asked().await;
 		let _msf = msf.accept(None);
 		settle().await;
 		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
@@ -2386,7 +2396,7 @@ mod tests {
 	// An MSF catalog that answers after hang's refusal is read as well.
 	#[tokio::test(start_paused = true)]
 	async fn an_msf_catalog_is_read_after_the_hang_refusal() {
-		let (mut subscribing, hang, msf) = asked().await;
+		let (mut subscribing, hang, msf, _live) = asked().await;
 		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		settle().await;
 		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
@@ -2399,7 +2409,7 @@ mod tests {
 	// Once hang is refused, the subscription waits for MSF's answer, however long it takes.
 	#[tokio::test(start_paused = true)]
 	async fn an_unanswered_msf_catalog_is_waited_for_after_the_hang_refusal() {
-		let (mut subscribing, hang, msf) = asked().await;
+		let (mut subscribing, hang, msf, _live) = asked().await;
 		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		settle().await;
 		kio::clock::sleep(Duration::from_secs(60)).await;
@@ -2413,15 +2423,15 @@ mod tests {
 	// An MSF refusal after hang's ends the subscription at once, without the wait for an answer.
 	#[tokio::test(start_paused = true)]
 	async fn an_msf_refusal_after_the_hang_refusal_is_immediate() {
-		let (mut subscribing, hang, msf) = asked().await;
+		let (mut subscribing, hang, msf, _live) = asked().await;
 		hang.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		settle().await;
 		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
 
 		let started = kio::clock::now();
 		msf.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
-		let answer = kio::wait(|waiter| subscribing.poll_ok(waiter)).await;
-		assert!(answer.is_err());
+		let answer = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
+		assert!(answer.expect("the refusal ends the subscription").is_err());
 		assert_eq!(kio::clock::now(), started);
 	}
 
