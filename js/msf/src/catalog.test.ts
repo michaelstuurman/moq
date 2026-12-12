@@ -13,8 +13,17 @@ function decodeJson(raw: Uint8Array): Record<string, unknown> {
 test("preserves explicit catalog metadata and rejects negative timing", () => {
 	const catalog = { tracks: [], generatedAt: 0, isComplete: false };
 	expect(decode(encode(catalog))).toEqual(catalog);
-	for (const field of ["jitter", "delay"]) {
+	for (const field of ["jitter", "delay", "maxGroupDuration"]) {
 		expect(() => encode({ tracks: [{ name: "v", packaging: "loc", [field]: -1 }] })).toThrow();
+	}
+});
+
+test("keeps maxGroupDuration through decode and encode", () => {
+	for (const maxGroupDuration of [2000, 2002.5]) {
+		const track = { name: "v", packaging: "loc", role: "video", maxGroupDuration };
+		const catalog = decode(encodeJson({ version: "draft-01", tracks: [track] }));
+		expect(catalog.tracks[0]?.maxGroupDuration).toBe(maxGroupDuration);
+		expect(decodeJson(encode(catalog)).tracks).toEqual([expect.objectContaining({ maxGroupDuration })]);
 	}
 });
 
