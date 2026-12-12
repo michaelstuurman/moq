@@ -103,6 +103,9 @@ struct Feed {
 	/// a player computes its window from it, so a catalog clock that appears or changes must not
 	/// move it. Reset with the publisher run, like `anchor`.
 	presented: Option<Wall>,
+	/// How many times another publisher run restarted the listing (see
+	/// [`Fanout::set_generation`]).
+	restarts: u64,
 	/// The publisher run every segment URL carries; late-created renditions inherit it.
 	generation: Option<Arc<str>>,
 	/// The playlist window duration applied on every push (see
@@ -244,6 +247,7 @@ impl Producer {
 					cut: false,
 					anchor: None,
 					presented: None,
+					restarts: 0,
 					generation: None,
 					window,
 				}),
@@ -286,6 +290,11 @@ impl Producer {
 	/// segment is listed.
 	pub fn anchor(&self) -> Option<Wall> {
 		self.fanout.feed.read().anchor
+	}
+
+	/// The publisher run listed now, counted from zero: another run restarts the listing.
+	pub fn run(&self) -> u64 {
+		self.fanout.feed.read().restarts
 	}
 
 	/// The `availabilityStartTime` a live DASH manifest uses: the one already presented this run
@@ -521,6 +530,7 @@ impl Fanout {
 			feed.discontinuities.restart();
 			feed.anchor = None;
 			feed.presented = None;
+			feed.restarts += 1;
 		}
 		feed.targets.retain(|target| {
 			let Some(rendition) = target.upgrade() else {
