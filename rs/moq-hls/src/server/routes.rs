@@ -113,7 +113,10 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
 	let (video, audio) = broadcaster.variants(query);
 	if video.is_empty() && audio.is_empty() {
-		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
+		return match broadcaster.unreadable() {
+			Some(err) => server_error(err),
+			None => refused(StatusCode::NOT_FOUND, NO_RENDITIONS),
+		};
 	}
 	m3u8(crate::export::master::render(&video, &audio))
 }
@@ -129,7 +132,10 @@ async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: b
 async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.ready()).await;
 	if broadcaster.is_empty() {
-		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
+		return match broadcaster.unreadable() {
+			Some(err) => server_error(err),
+			None => refused(StatusCode::NOT_FOUND, NO_RENDITIONS),
+		};
 	}
 	// A manifest whose renditions are all empty confuses players; give the broadcast a moment
 	// to index its first complete segment before answering.

@@ -142,6 +142,9 @@ struct State {
 	/// on, held subscribed so an on-demand publisher produces the media its interval is measured
 	/// from (see [`hold`]).
 	waiting: BTreeMap<Key, (Held, Owner)>,
+	/// Why the catalog read last could not be read, while it was skipped and no later one could
+	/// be: the set stays as it was, but an empty one can tell why.
+	unreadable: Option<crate::Error>,
 }
 
 /// A rendition set and its audio in catalog quality order.
@@ -364,6 +367,26 @@ impl Producer {
 	)]
 	pub fn is_empty(&self) -> bool {
 		self.state.read().listed().0.is_empty()
+	}
+
+	/// Why the last catalog was skipped as unreadable, while no later one could be read.
+	#[cfg(feature = "server")]
+	pub fn unreadable(&self) -> Option<crate::Error> {
+		self.state.read().unreadable.clone()
+	}
+
+	/// Record why the last catalog was skipped as unreadable, or that a later one was read.
+	pub fn set_unreadable(&self, unreadable: Option<crate::Error>) {
+		// Compared first, so an unchanged status wakes no reader of the set.
+		let same = |current: &Option<crate::Error>| {
+			current.as_ref().map(ToString::to_string) == unreadable.as_ref().map(ToString::to_string)
+		};
+		if same(&self.state.read().unreadable) {
+			return;
+		}
+		if let Ok(mut state) = self.state.write() {
+			state.unreadable = unreadable;
+		}
 	}
 
 	/// Whether any rendition could still be listed: enabled and not failed on its own.

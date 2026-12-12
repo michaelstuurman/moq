@@ -737,3 +737,46 @@ async fn a_late_hang_catalog_brings_its_includes_and_clock() {
 		kio::clock::sleep(Duration::from_millis(10)).await;
 	}
 }
+
+// A broadcast whose only MSF catalog cannot be read answers an error rather than "no
+// renditions", while hang is still asked; the next readable MSF catalog is listed.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_first_msf_catalog_answers_an_error() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let route = origin
+		.route(
+			"room/live",
+			moq_net::origin::RouteOptions::hidden().with_identity(root.clone(), 0),
+		)
+		.unwrap();
+	let publication = route.broadcast();
+	let msf = publication
+		.create_track("catalog", hang::Catalog::default_track_info())
+		.unwrap();
+	let _bad = msf
+		.append_group(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"{")))
+		.unwrap();
+	let video = publication
+		.create_track("same", hang::container::track_info(1))
+		.unwrap();
+	frames(&video, 0);
+	route.announce().unwrap();
+	let server = Server::new(origin.consume(), Default::default());
+
+	for uri in [
+		"/room/live/master.m3u8?jwt=viewer",
+		"/room/live/manifest.mpd?jwt=viewer",
+	] {
+		let (status, body) = request(&server, uri).await;
+		assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}: {body}");
+	}
+
+	let json = r#"{"version":"draft-01","tracks":[{"name":"same","packaging":"legacy","isLive":true,
+		"role":"video","codec":"vp8","width":320,"height":240,"maxGroupDuration":2000}]}"#;
+	let _good = msf
+		.append_group(Frame::new(Timestamp::from_millis(1).unwrap(), bytes::Bytes::from(json)))
+		.unwrap();
+	frames(&video, 3);
+	master(&server, "video/same", true).await;
+}

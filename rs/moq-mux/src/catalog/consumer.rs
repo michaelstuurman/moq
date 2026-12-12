@@ -43,6 +43,8 @@ enum State<E: CatalogExt> {
 	Fallback {
 		msf: super::msf::Consumer<E>,
 		hang: Retry<E>,
+		/// Why the last MSF catalog could not be read, until one can be.
+		unreadable: Option<crate::Error>,
 	},
 	/// The MSF track ended or failed while hang is still asked for: nothing is read until a
 	/// retried hang track yields a catalog or the broadcast closes. See
@@ -51,6 +53,8 @@ enum State<E: CatalogExt> {
 		hang: Retry<E>,
 		/// How the MSF track ended, which the stream ends with once the broadcast closes.
 		ended: Result<(), crate::Error>,
+		/// Why the last MSF catalog could not be read, if no later one could.
+		unreadable: Option<crate::Error>,
 	},
 	/// Switched to hang before MSF answered: its first snapshot is the next one read.
 	Primed {
@@ -65,6 +69,16 @@ impl<E: CatalogExt> Consumer<E> {
 		match &self.inner {
 			State::Msf(consumer) | State::Fallback { msf: consumer, .. } => consumer.mpeg2ts(),
 			_ => &[],
+		}
+	}
+
+	/// Why the last MSF catalog could not be read, while a consumer from
+	/// [`Subscribing::hang_or_msf`] reads MSF and no later MSF catalog could be. Such a catalog is
+	/// skipped rather than ending the stream, so this is how a reader can tell it.
+	pub fn unreadable(&self) -> Option<&crate::Error> {
+		match &self.inner {
+			State::Fallback { unreadable, .. } | State::Awaiting { unreadable, .. } => unreadable.as_ref(),
+			_ => None,
 		}
 	}
 
@@ -286,6 +300,7 @@ impl<E: CatalogExt> Subscribing<E> {
 						Answer::Ready(track) => State::Fallback {
 							msf: self.msf(*track),
 							hang: *retry,
+							unreadable: None,
 						},
 						// MSF may never answer, so hang is asked again meanwhile.
 						Answer::Asking(msf) => {
@@ -310,6 +325,7 @@ impl<E: CatalogExt> Subscribing<E> {
 								inner: State::Fallback {
 									msf: self.msf(track),
 									hang: *retry,
+									unreadable: None,
 								},
 							})),
 							Err(_) => {
@@ -464,7 +480,7 @@ impl<E: CatalogExt> Stream for Consumer<E> {
 			}
 			let next = match &mut self.inner {
 				State::Primed { .. } => unreachable!("read above"),
-				State::Awaiting { hang, ended } => {
+				State::Awaiting { hang, ended, .. } => {
 					if hang.broadcast.poll_closed(waiter).is_pending() {
 						return Poll::Pending;
 					}
@@ -473,15 +489,17 @@ impl<E: CatalogExt> Stream for Consumer<E> {
 					self.inner = State::Closed(CatalogFormat::Msf);
 					return Poll::Ready(ended.map(|()| None));
 				}
-				State::Fallback { msf, hang } => {
+				State::Fallback { msf, hang, unreadable } => {
 					let ended = match ready!(msf.poll_read(waiter)) {
 						super::msf::Read::Catalog(catalog) => {
 							hang.settle();
+							*unreadable = None;
 							return Poll::Ready(Ok(Some(*catalog)));
 						}
 						// One catalog that cannot be read: the next one may be, so MSF stays.
 						super::msf::Read::Unreadable(err) => {
 							tracing::warn!(%err, "skipping an MSF catalog that cannot be read");
+							*unreadable = Some(err);
 							continue;
 						}
 						super::msf::Read::Ended => {
@@ -494,13 +512,18 @@ impl<E: CatalogExt> Stream for Consumer<E> {
 						}
 					};
 					// Hang may still come while the broadcast lives.
-					let State::Fallback { mut hang, .. } =
-						std::mem::replace(&mut self.inner, State::Closed(CatalogFormat::Msf))
+					let State::Fallback {
+						mut hang, unreadable, ..
+					} = std::mem::replace(&mut self.inner, State::Closed(CatalogFormat::Msf))
 					else {
 						unreachable!("falling back above");
 					};
 					hang.hurry();
-					self.inner = State::Awaiting { hang, ended };
+					self.inner = State::Awaiting {
+						hang,
+						ended,
+						unreadable,
+					};
 					continue;
 				}
 				State::Hang(consumer) => consumer.poll_next(waiter),
@@ -881,6 +904,35 @@ mod tests {
 			.unwrap();
 		assert_eq!(recv(&mut read).await, (vec!["h".to_string()], CatalogFormat::Hang));
 		reader.abort();
+	}
+
+	/// A skipped MSF catalog can be told: `unreadable` names it until a later one is read.
+	#[tokio::test(start_paused = true)]
+	async fn hang_or_msf_tells_a_skipped_msf_catalog() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let mut subscribing = Subscribing::<()>::hang_or_msf(&broadcast.consume());
+		assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
+		let refused = || moq_net::Error::Stream(moq_net::StreamError::NotFound);
+		within!(requests.requested_track()).unwrap().reject(refused());
+		let track = within!(requests.requested_track())
+			.unwrap()
+			.accept(hang::Catalog::default_track_info());
+		let unreadable = moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, bytes::Bytes::from_static(b"{"));
+		let _bad = track.append_group(unreadable).unwrap();
+		let mut consumer = within!(kio::wait(|waiter| subscribing.poll_ok(waiter))).unwrap();
+		assert!(consumer.unreadable().is_none(), "nothing read yet");
+
+		within!(kio::wait(|waiter| match consumer.poll_next(waiter) {
+			Poll::Pending if consumer.unreadable().is_some() => Poll::Ready(()),
+			Poll::Pending => Poll::Pending,
+			Poll::Ready(next) => panic!("the unreadable catalog is skipped, not {next:?}"),
+		}));
+
+		let _good = track.append_group(msf_catalog("a", 1_000)).unwrap();
+		within!(consumer.next()).unwrap().expect("the readable catalog");
+		assert!(consumer.unreadable().is_none(), "a readable catalog clears it");
+		drop(requests);
 	}
 
 	/// A publisher lost while MSF is read, its MSF track failing and then its broadcast closing,

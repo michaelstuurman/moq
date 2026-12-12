@@ -580,6 +580,18 @@ impl Broadcaster {
 	pub(crate) fn is_empty(&self) -> bool {
 		self.renditions.is_empty()
 	}
+
+	/// Why nothing is listed, when the catalog read last was skipped because it could not be read
+	/// while the broadcast is still followed.
+	#[cfg(feature = "server")]
+	pub(crate) fn unreadable(&self) -> Option<crate::Error> {
+		self.renditions
+			.unreadable()
+			.filter(|_| self.renditions.is_empty())
+			.map(|source| crate::Error::CatalogFailed {
+				source: Box::new(source),
+			})
+	}
 }
 
 /// What a catalog watcher reconciles besides its own rendition set.
@@ -678,6 +690,11 @@ impl WatchCatalog {
 				tracing::warn!(%err, "broadcast catalog stream ended with error");
 				err.into()
 			}));
+		}
+		// A catalog skipped as unreadable leaves the set as it was; an empty set tells why.
+		if let Role::Root(_) = &self.role {
+			self.renditions
+				.set_unreadable(consumer.unreadable().map(|err| err.clone().into()));
 		}
 		if let (Role::Include(root), Some(catalog)) = (&self.role, &latest)
 			&& let Poll::Ready(Ok(())) = root.poll(waiter, |sync| match **sync != catalog.sync {
