@@ -19909,6 +19909,10 @@ rec {
             packageId = "num_enum";
           }
           {
+            name = "rand";
+            packageId = "rand 0.10.4";
+          }
+          {
             name = "roxmltree";
             packageId = "roxmltree";
           }

@@ -1026,6 +1026,7 @@ dependencies = [
  "mp4-atom",
  "mpeg2ts",
  "num_enum",
+ "rand",
  "roxmltree",
  "rustc-hash",
  "scuffle-av1",
