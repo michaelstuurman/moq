@@ -758,6 +758,10 @@ impl WatchCatalog {
 	/// Record the catalog's end in the renditions.
 	fn finish(&self, result: crate::Result<()>) {
 		let failed = result.is_err();
+		// The stream ended, so no catalog is still skipped; a failure answers for itself.
+		if let Role::Root(_) = &self.role {
+			self.renditions.set_unreadable(None);
+		}
 		self.renditions.finish(result);
 		// The root catalog lists the includes: once it fails, stop following and advertising
 		// them too. A clean end freezes the final catalog, which keeps its entries, as the own

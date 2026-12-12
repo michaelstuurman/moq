@@ -781,6 +781,43 @@ async fn an_unreadable_first_msf_catalog_answers_an_error() {
 	master(&server, "video/same", true).await;
 }
 
+// The 500 for an unreadable MSF catalog lasts only while the broadcast is followed: once the MSF
+// track ends cleanly and the broadcast closes, an empty export answers 404 again.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_msf_catalog_answers_404_once_the_broadcast_ends() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let route = origin
+		.route(
+			"room/live",
+			moq_net::origin::RouteOptions::hidden().with_identity(root.clone(), 0),
+		)
+		.unwrap();
+	let msf = route
+		.broadcast()
+		.create_track("catalog", hang::Catalog::default_track_info())
+		.unwrap();
+	msf.append_group(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"{")))
+		.unwrap()
+		.finish()
+		.unwrap();
+	route.announce().unwrap();
+	let server = Server::new(origin.consume(), Default::default());
+	let broadcaster = server.broadcaster("room/live").await.expect("announced");
+	let (status, _) = request(&server, "/room/live/master.m3u8?jwt=viewer").await;
+	assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+	drop(msf.finish().unwrap());
+	drop(route);
+	kio::clock::timeout(Duration::from_secs(10), broadcaster.closed())
+		.await
+		.expect("the broadcast ends");
+	assert!(
+		broadcaster.unreadable().is_none(),
+		"the skipped catalog no longer answers"
+	);
+}
+
 // The grid kept across a switch from MSF to hang reaches the includes too: hang naming 4 s
 // leaves the include on the 2 s MSF listed.
 #[tokio::test(start_paused = true)]

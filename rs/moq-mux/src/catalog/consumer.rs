@@ -74,7 +74,8 @@ impl<E: CatalogExt> Consumer<E> {
 
 	/// Why the last MSF catalog could not be read, while a consumer from
 	/// [`Subscribing::hang_or_msf`] reads MSF and no later MSF catalog could be. Such a catalog is
-	/// skipped rather than ending the stream, so this is how a reader can tell it.
+	/// skipped rather than ending the stream, so this is how a reader can tell it. Skipping one
+	/// does not wake the reader: it sees this change when it next polls.
 	pub fn unreadable(&self) -> Option<&crate::Error> {
 		match &self.inner {
 			State::Fallback { unreadable, .. } | State::Awaiting { unreadable, .. } => unreadable.as_ref(),
